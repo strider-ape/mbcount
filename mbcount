@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""mbcount: a big MB counter that never skips a number: 421, 422, 423, ...
+
+  mbcount                          everything this PC downloads from now on (all apps)
+  mbcount net [IFACE]              the same, for one network interface
+  mbcount watch PATH               a file or folder as it grows (any download or copy, e.g. to the HDD)
+  mbcount run CMD ARGS...          run a command; count what the PC downloads while it runs
+  mbcount run --watch PATH CMD...  run a command; count PATH growing (use this for copies)
+  CMD1 | mbcount | CMD2            bytes flowing through a pipe (like pv)
+
+Options (anywhere; with run, put them before the word run):
+  --total SIZE   e.g. 20.4G or 750M: adds a bar, % and time left
+  --mib          count MiB (1,048,576 bytes; what rclone and Dolphin show) instead of MB (1,000,000)
+  --fps N        frames per second, default 60. The counter moves at most 1 per frame, so it
+                 never skips, but above N MB/s it falls behind (the screen says by how much).
+
+Ctrl-C quits. In run mode Ctrl-C also stops the command. The command's own output goes to
+~/.cache/mbcount/run.log (its last line is shown at the bottom). Commands that ask for input
+(a sudo password) can't be used with run: start them normally and use watch in a second tab.
+"""
+import os, sys, time, threading, subprocess, collections, re, shutil
+
+BITS = {'0': '111101101101111', '1': '010110010010111', '2': '111001111100111', '3': '111001111001111',
+        '4': '101101111001001', '5': '111100111001111', '6': '111100111101111', '7': '111001001001001',
+        '8': '111101111101111', '9': '111101111001111'}
+DIM, BOLD, ACC, RST = '\x1b[2m', '\x1b[1m', '\x1b[1;36m', '\x1b[0m'
+LOGDIR = os.path.expanduser('~/.cache/mbcount')
+
+
+def glyph(ch):
+    if ch == ',':
+        return ['  ', '  ', '  ', '██', '█ ']
+    b = BITS[ch]
+    return [''.join('██' if b[r * 3 + c] == '1' else '  ' for c in range(3)) for r in range(5)]
+
+
+def big(text):
+    rows = [''] * 5
+    for i, ch in enumerate(text):
+        for r, g in enumerate(glyph(ch)):
+            rows[r] += ('  ' if i else '') + g
+    return rows
+
+
+def die(msg):
+    sys.stderr.write('mbcount: ' + msg + '\n')
+    sys.exit(2)
+
+
+def parse_size(s, base):
+    m = re.fullmatch(r'\s*([\d.]+)\s*([kKmMgGtT]?)(i?)[bB]?\s*', s)
+    if not m:
+        die(f'cannot read the size {s!r} (try 20.4G or 750M)')
+    p = 'KMGT'.index(m[2].upper()) + 1 if m[2] else 2
+    return int(float(m[1]) * (1024 if (m[3] or base == 1024) else 1000) ** p)
+
+
+def hms(s):
+    s = int(max(0, s))
+    return f'{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}' if s >= 3600 else f'{s // 60}:{s % 60:02d}'
+
+
+def default_iface():
+    try:
+        for line in open('/proc/net/route').read().splitlines()[1:]:
+            f = line.split()
+            if f[1] == '00000000':
+                return f[0]
+    except OSError:
+        pass
+    die('no network connection found; name one: mbcount net IFACE')
+
+
+def tree_size(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    if not os.path.isdir(path) or os.path.islink(path):
+        return st.st_size
+    total = 0
+    for dp, dns, fns in os.walk(path):
+        for n in fns:
+            try:
+                total += os.lstat(os.path.join(dp, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+class Net:
+    interval = 0.05
+
+    def __init__(self, iface):
+        self.f = f'/sys/class/net/{iface}/statistics/rx_bytes'
+        if not os.path.exists(self.f):
+            die(f'no network interface {iface!r}')
+        self.label = f'Downloaded by this PC, all apps ({iface})'
+        self.start = self.raw()
+        self.done = False
+
+    def raw(self):
+        return int(open(self.f).read())
+
+    def read(self):
+        return self.raw() - self.start
+
+
+class Watch:
+    interval = 0.5
+
+    def __init__(self, path, total):
+        self.path, self.total, self.done = path, total, False
+        self.label = f'Size of {path}'
+
+    def read(self):
+        v = tree_size(self.path)
+        if self.total and v >= self.total:
+            self.done = True
+        return v
+
+
+class Pipe:
+    interval = 0.02
+
+    def __init__(self):
+        if sys.stdout.isatty():
+            die('in a pipe, send the output somewhere:  CMD | mbcount | CMD2   or   CMD | mbcount > FILE')
+        self.n, self.done, self.label = 0, False, 'Through the pipe'
+        threading.Thread(target=self.copy, daemon=True).start()
+
+    def copy(self):
+        try:
+            while True:
+                b = os.read(0, 1 << 20)
+                if not b:
+                    break
+                v = memoryview(b)
+                while v:
+                    v = v[os.write(1, v):]
+                self.n += len(b)
+        except OSError as e:
+            sys.stderr.write(f'mbcount: pipe stopped: {e}\n')
+        self.done = True
+
+    def read(self):
+        return self.n
+
+
+class Run:
+    def __init__(self, cmd, inner):
+        if not cmd:
+            die('run what? e.g.  mbcount run rclone copy gdrive:Music ~/Music')
+        self.inner, self.interval, self.done = inner, inner.interval, False
+        self.label = inner.label
+        os.makedirs(LOGDIR, exist_ok=True)
+        self.log = os.path.join(LOGDIR, 'run.log')
+        try:
+            self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(self.log, 'wb'),
+                                      stderr=subprocess.STDOUT)
+        except OSError as e:
+            die(f'cannot start {cmd[0]}: {e.strerror}')
+        self.name = ' '.join(cmd)
+
+    def read(self):
+        v = self.inner.read()
+        if self.p.poll() is not None:
+            self.done = True
+        return v
+
+    def last_line(self):
+        try:
+            with open(self.log, 'rb') as f:
+                f.seek(max(0, os.path.getsize(self.log) - 4096))
+                parts = [p.strip() for p in re.split(rb'[\r\n]', f.read())]
+            parts = [p for p in parts if p]
+            return re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', parts[-1].decode(errors='replace')) if parts else ''
+        except OSError:
+            return ''
+
+
+def parse(argv):
+    o = {'total': None, 'base': 1000, 'fps': 60}
+    src_args, a = [], list(argv)
+    while a:
+        k = a.pop(0)
+        if k == 'run':
+            src_args += [k] + a
+            break
+        if not k.startswith('--'):
+            src_args.append(k)
+        elif k in ('--help',):
+            print(__doc__); sys.exit(0)
+        elif k == '--mib':
+            o['base'] = 1024
+        elif k == '--total' and a:
+            o['total'] = a.pop(0)
+        elif k.startswith('--total='):
+            o['total'] = k.split('=', 1)[1]
+        elif k == '--fps' and a:
+            o['fps'] = max(5, min(240, int(a.pop(0))))
+        else:
+            die(f'unknown option {k} (see mbcount --help)')
+    total = parse_size(o['total'], o['base']) if o['total'] else None
+    a = src_args
+    mode = a.pop(0) if a else None
+    if mode in ('-h', 'help'):
+        print(__doc__); sys.exit(0)
+    if mode is None:
+        src = Pipe() if not sys.stdin.isatty() else Net(default_iface())
+    elif mode == 'net':
+        src = Net(a[0] if a else default_iface())
+    elif mode == 'watch':
+        if not a:
+            die('watch what? e.g.  mbcount watch ~/Music')
+        src = Watch(os.path.abspath(os.path.expanduser(a[0])), total)
+    elif mode == 'run':
+        inner = Net(default_iface())
+        if a and a[0] == '--watch':
+            if len(a) < 2:
+                die('--watch needs a path')
+            inner = Watch(os.path.abspath(os.path.expanduser(a[1])), None)
+            a = a[2:]
+        if a and a[0] == '--':
+            a = a[1:]
+        src = Run(a, inner)
+    else:
+        die(f'unknown mode {mode!r} (see mbcount --help)')
+    return src, total, o['base'], o['fps']
+
+
+def main():
+    src, total, base, fps = parse(sys.argv[1:])
+    unit = 10 ** 6 if base == 1000 else 1 << 20
+    un, gn, gdiv = ('MB', 'GB', 1000) if base == 1000 else ('MiB', 'GiB', 1024)
+    samples = collections.deque([(time.monotonic(), src.read())])
+    state = {'finished': False}
+    lock = threading.Lock()
+
+    def sampler():
+        while True:
+            time.sleep(src.interval)
+            v, t = src.read(), time.monotonic()
+            with lock:
+                samples.append((t, v))
+                while len(samples) > 2 and t - samples[0][0] > 3:
+                    samples.popleft()
+                if src.done:
+                    state['finished'] = True
+                    return
+    threading.Thread(target=sampler, daemon=True).start()
+
+    try:
+        tty = open('/dev/tty', 'w')
+    except OSError:
+        tty = sys.stderr
+    w = tty.write
+    w('\x1b[?1049h\x1b[?25l')
+    t0, shown, frame = time.monotonic(), None, 1 / fps
+    nxt = t0
+    try:
+        while True:
+            now = time.monotonic()
+            with lock:
+                (ta, ba), (tp, bp), (tb, bb) = samples[0], samples[-2 if len(samples) > 1 else -1], samples[-1]
+                finished = state['finished']
+            rate = max(0.0, (bb - ba) / (tb - ta)) if tb > ta else 0.0
+            est = bb if (finished or tb <= tp) else bp + (bb - bp) * min(1.0, (now - tb) / (tb - tp))
+            target = int(est // unit)
+            if shown is None or target < shown - 50:
+                shown = target
+            elif target > shown:
+                shown += 1
+            draw(w, tty, src, shown, target, rate / unit, now - t0, total, unit, un, gn, gdiv, fps)
+            if finished and shown >= int(bb // unit):
+                break
+            nxt += frame
+            time.sleep(max(0, nxt - time.monotonic()))
+            if nxt < time.monotonic() - 1:
+                nxt = time.monotonic()
+        time.sleep(1.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        w('\x1b[?25h\x1b[?1049l')
+        tty.flush()
+    el = time.monotonic() - t0
+    msg = f'{src.label}: {shown:,} {un} ({shown / gdiv:,.3f} {gn}) after {hms(el)}'
+    if isinstance(src, Run):
+        if src.p.poll() is None:
+            try:
+                src.p.wait(10)
+            except subprocess.TimeoutExpired:
+                src.p.terminate()
+        rc = src.p.returncode
+        msg += f'\n{src.name}\n  -> {"finished OK" if rc == 0 else f"exit code {rc}"}. Its output: {src.log}'
+        if rc not in (0, None):
+            msg += '\n' + ''.join(open(src.log, errors='replace').readlines()[-5:])
+    tty.write(msg + '\n')
+    tty.flush()
+    return src.p.returncode if isinstance(src, Run) else 0
+
+
+def draw(w, tty, src, shown, target, speed, el, total, unit, un, gn, gdiv, fps):
+    try:
+        W, H = os.get_terminal_size(tty.fileno())
+    except OSError:
+        W, H = 80, 24
+    W = max(20, W)
+    lines = [''] * H
+
+    def put(row, segs, align='left'):
+        if not 0 <= row < H:
+            return
+        plain = ''.join(s for s, _ in segs)
+        room = W - 1
+        pad = 0 if align == 'left' else max(0, (room - len(plain)) // 2 if align == 'center' else room - len(plain))
+        out, n = ' ' * pad, pad
+        for s, sty in segs:
+            s = s[:max(0, room - n)]
+            n += len(s)
+            out += (sty + s + RST) if (sty and s) else s
+        lines[row] = out
+
+    def put2(row, left, right):
+        l, r = left[:max(0, W - 2 - len(right[0]))], right
+        lines[row] = (DIM + l + RST) + ' ' * max(1, W - 1 - len(l) - len(r[0])) + (r[1] or '') + r[0] + RST
+
+    put2(0, ' ' + src.label, (hms(el) + ' ', DIM))
+    num = f'{shown:,}'
+    rows = big(num)
+    bw = len(rows[0]) + 2 + len(un)
+    top = max(2, (H - 13) // 2)
+    if bw < W - 1 and H >= 12:
+        for i, r in enumerate(rows):
+            put(top + i, [(r, BOLD)] + ([('  ' + un, DIM)] if i == 4 else [('  ' + ' ' * len(un), None)]), 'center')
+        y = top + 6
+    else:
+        put(top, [(num, BOLD), (' ' + un, DIM)], 'center')
+        y = top + 2
+    put(y, [(f'{speed:,.1f} {un}/s', None)], 'center')
+    y += 2
+    if total:
+        frac = min(1.0, shown * unit / total)
+        bar_w = max(10, min(50, W - 30))
+        fill = int(frac * bar_w)
+        left = (total - min(total, target * unit)) / (speed * unit) if speed > 0 else None
+        put(y, [('█' * fill, ACC), ('░' * (bar_w - fill), DIM),
+                (f'  {frac * 100:5.1f} %   ' + (f'{hms(left)} left' if left is not None else ''), None)], 'center')
+        put(y + 1, [(f'of {total / unit:,.0f} {un}', DIM)], 'center')
+        y += 3
+    behind = target - shown
+    if behind > 3:
+        put(y, [(f'never skip: {behind:,} {un} behind (faster than {fps} {un}/s)', DIM)], 'center')
+    hint = (src.last_line() if isinstance(src, Run) else '') or 'Ctrl-C to quit'
+    put2(H - 1, ' ' + hint, (f'{shown / gdiv:,.3f} {gn} ', None))
+    w('\x1b[H' + '\n'.join(l + '\x1b[K' for l in lines) + '\x1b[J')
+    tty.flush()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
