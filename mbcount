@@ -257,6 +257,7 @@ def main():
     w = tty.write
     w('\x1b[?1049h\x1b[?25l')
     t0, shown, frame = time.monotonic(), None, 1 / fps
+    shown_rate, rate_t = 0.0, 0.0
     nxt = t0
     try:
         while True:
@@ -271,7 +272,9 @@ def main():
                 shown = target
             elif target > shown:
                 shown += 1
-            draw(w, tty, src, shown, target, rate / unit, now - t0, total, unit, un, gn, gdiv, fps)
+            if now - rate_t >= 0.5 or finished:
+                shown_rate, rate_t = rate, now
+            draw(w, tty, src, shown, target, shown_rate / unit, now - t0, total, unit, un, gn, gdiv, fps)
             if finished and shown >= int(bb // unit):
                 break
             nxt += frame
@@ -354,8 +357,11 @@ def draw(w, tty, src, shown, target, speed, el, total, unit, un, gn, gdiv, fps):
         put(y, [(f'never skip: {behind:,} {un} behind (faster than {fps} {un}/s)', DIM)], 'center')
     hint = (src.last_line() if isinstance(src, Run) else '') or 'Ctrl-C to quit'
     put2(H - 1, ' ' + hint, (f'{shown / gdiv:,.3f} {gn} ', None))
-    w('\x1b[H' + '\n'.join(l + '\x1b[K' for l in lines) + '\x1b[J')
-    tty.flush()
+    frame = '\x1b[H' + '\n'.join(l + '\x1b[K' for l in lines) + '\x1b[J'
+    if frame != getattr(draw, 'last', None):
+        draw.last = frame
+        w(frame)
+        tty.flush()
 
 
 if __name__ == '__main__':
