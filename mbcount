@@ -4,27 +4,41 @@
   mbcount                          everything this PC downloads from now on (all apps)
   mbcount net [IFACE]              the same, for one network interface
   mbcount watch PATH               a file or folder as it grows (any download or copy, e.g. to the HDD)
+  mbcount cp SRC... DEST           copy files and folders itself, with a bar, % and time left
   mbcount run CMD ARGS...          run a command; count what the PC downloads while it runs
   mbcount run --watch PATH CMD...  run a command; count PATH growing (use this for copies)
   CMD1 | mbcount | CMD2            bytes flowing through a pipe (like pv)
+  mbcount < FILE | CMD             the same, with a bar: the total is the file's size
 
 Options (anywhere; with run, put them before the word run):
   --total SIZE   e.g. 20.4G or 750M: adds a bar, % and time left
+  --like PATH    the same, taking the size of PATH as the total: watch a copy's target --like its source
+  --disk         watch: count the space really used on disk, not the size the files claim. Use it for
+                 downloads that reserve the whole file at the start (qBittorrent, aria2, some browsers)
   --mib          count MiB (1,048,576 bytes; what rclone and Dolphin show) instead of MB (1,000,000)
   --fps N        frames per second, default 60. The counter moves at most 1 per frame, so it
                  never skips, but above N MB/s it falls behind (the screen says by how much).
+  --quiet        no bell or desktop notification when it finishes
+
+cp works like cp -r: SRC goes into DEST if DEST is a folder, else it becomes DEST. File times and
+permissions are kept. Files already there with the same size and time are skipped, so a cp that was
+stopped carries on where it left off. It counts what has reached the disk, so when it ends, the copy
+really is finished (a USB stick is safe to remove). Ctrl-C stops it and removes the unfinished file.
 
 Ctrl-C quits. In run mode Ctrl-C also stops the command. The command's own output goes to
 ~/.cache/mbcount/run.log (its last line is shown at the bottom). Commands that ask for input
 (a sudo password) can't be used with run: start them normally and use watch in a second tab.
 """
-import os, sys, time, threading, subprocess, collections, re, shutil
+import os, sys, time, threading, subprocess, collections, re, shutil, stat, glob
 
 BITS = {'0': '111101101101111', '1': '010110010010111', '2': '111001111100111', '3': '111001111001111',
         '4': '101101111001001', '5': '111100111001111', '6': '111100111101111', '7': '111001001001001',
         '8': '111101111101111', '9': '111101111001111'}
 DIM, BOLD, ACC, RST = '\x1b[2m', '\x1b[1m', '\x1b[1;36m', '\x1b[0m'
 LOGDIR = os.path.expanduser('~/.cache/mbcount')
+KEEP_LOGS = 20
+STALL = 30          # seconds without new bytes before the screen says so
+NOTIFY_AFTER = 10   # seconds; quicker jobs finish while you are still looking
 
 
 def glyph(ch):
@@ -49,7 +63,7 @@ def die(msg):
 
 def parse_size(s, base):
     m = re.fullmatch(r'\s*([\d.]+)\s*([kKmMgGtT]?)(i?)[bB]?\s*', s)
-    if not m:
+    if not m or m[1].count('.') > 1:
         die(f'cannot read the size {s!r} (try 20.4G or 750M)')
     p = 'KMGT'.index(m[2].upper()) + 1 if m[2] else 2
     return int(float(m[1]) * (1024 if (m[3] or base == 1024) else 1000) ** p)
@@ -71,62 +85,141 @@ def default_iface():
     die('no network connection found; name one: mbcount net IFACE')
 
 
-def tree_size(path):
+def size_of(st, disk):
+    return st.st_blocks * 512 if disk else st.st_size
+
+
+def tree_size(path, disk=False):
+    """Bytes in a file or folder. Hard-linked files count once; symlinks are not followed."""
     try:
         st = os.lstat(path)
     except OSError:
         return 0
-    if not os.path.isdir(path) or os.path.islink(path):
-        return st.st_size
-    total = 0
-    for dp, dns, fns in os.walk(path):
-        for n in fns:
-            try:
-                total += os.lstat(os.path.join(dp, n)).st_size
-            except OSError:
-                pass
+    if not stat.S_ISDIR(st.st_mode):
+        return size_of(st, disk)
+    total, seen, stack = 0, set(), [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_nlink > 1:
+                        if (st.st_dev, st.st_ino) in seen:
+                            continue
+                        seen.add((st.st_dev, st.st_ino))
+                    total += size_of(st, disk)
+        except OSError:
+            pass
     return total
 
 
-class Net:
+_libc = None
+
+
+def syncfs(fd):
+    """Write everything waiting for the filesystem that holds fd to the disk."""
+    global _libc
+    try:
+        if _libc is None:
+            import ctypes
+            _libc = ctypes.CDLL(None, use_errno=True)
+        if _libc.syncfs(fd) == 0:
+            return
+    except (OSError, AttributeError):
+        pass
+    os.sync()
+
+
+def notify(title, body):
+    if not shutil.which('notify-send'):
+        return
+    try:
+        subprocess.run(['notify-send', '-a', 'mbcount', title, body], timeout=5,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class Source:
+    interval, done, status, total = 0.5, False, '', None
+
+    def last_line(self):
+        return ''
+
+    def summary(self, completed):
+        return []
+
+    def exit_code(self, completed):
+        return 0
+
+
+class Net(Source):
     interval = 0.05
 
     def __init__(self, iface):
+        self.iface = iface
         self.f = f'/sys/class/net/{iface}/statistics/rx_bytes'
         if not os.path.exists(self.f):
             die(f'no network interface {iface!r}')
         self.label = f'Downloaded by this PC, all apps ({iface})'
-        self.start = self.raw()
-        self.done = False
+        self.last, self.n = self.raw(), 0
 
     def raw(self):
-        return int(open(self.f).read())
+        try:
+            with open(self.f) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return None
 
     def read(self):
-        return self.raw() - self.start
+        v = self.raw()
+        if v is None:
+            self.status = f'{self.iface} is down; waiting for it to come back'
+            return self.n
+        if self.last is None:
+            self.last = v
+        self.status = ''
+        # Add what came in since the last look. A counter that went down was reset (the
+        # interface came back), so everything it shows arrived since then.
+        self.n += v - self.last if v >= self.last else v
+        self.last = v
+        return self.n
 
 
-class Watch:
-    interval = 0.5
-
-    def __init__(self, path, total):
-        self.path, self.total, self.done = path, total, False
-        self.label = f'Size of {path}'
+class Watch(Source):
+    def __init__(self, path, total, disk):
+        self.path, self.total, self.disk = path, total, disk
+        self.label = f'Size of {path}' + (' (on disk)' if disk else '')
 
     def read(self):
-        v = tree_size(self.path)
+        t = time.monotonic()
+        v = tree_size(self.path, self.disk)
+        # A big folder takes a while to add up: look less often, so the scan never keeps the disk busy.
+        self.interval = max(0.5, min(5.0, 2 * (time.monotonic() - t)))
         if self.total and v >= self.total:
             self.done = True
         return v
 
 
-class Pipe:
+class Pipe(Source):
     interval = 0.02
 
     def __init__(self):
         if sys.stdout.isatty():
             die('in a pipe, send the output somewhere:  CMD | mbcount | CMD2   or   CMD | mbcount > FILE')
-        self.n, self.done, self.label = 0, False, 'Through the pipe'
+        self.n, self.label = 0, 'Through the pipe'
+        try:
+            st = os.fstat(0)
+            if stat.S_ISREG(st.st_mode) and st.st_size:
+                self.total = st.st_size - os.lseek(0, 0, os.SEEK_CUR)
+        except OSError:
+            pass
         threading.Thread(target=self.copy, daemon=True).start()
 
     def copy(self):
@@ -147,20 +240,208 @@ class Pipe:
         return self.n
 
 
-class Run:
+class Stop(Exception):
+    pass
+
+
+class Copy(Source):
+    interval = 0.05
+    SYNC_EVERY = 16 << 20   # the count is never more than this ahead of what is on the disk
+
+    def __init__(self, args):
+        if len(args) < 2:
+            die('copy what where? e.g.  mbcount cp ~/Music /media/usb/')
+        *srcs, dest = [os.path.abspath(os.path.expanduser(p)) for p in args]
+        into = os.path.isdir(dest)
+        if len(srcs) > 1 and not into:
+            die(f'{dest} is not a folder (it has to be, to copy more than one thing into it)')
+        if not into and not os.path.isdir(os.path.dirname(dest)):
+            die(f'no folder {os.path.dirname(dest)}')
+        self.dest, self.label = dest, f'Copying to {dest}'
+        self.n, self.total, self.copied, self.skipped = 0, 0, 0, 0
+        self.jobs, self.dirs, self.links, self.errors = [], [], [], []
+        self.stop, self.stopped, self.current, self.removed = False, False, 0, None
+        if sys.stderr.isatty():
+            sys.stderr.write('mbcount: looking at what to copy ...\r')
+            sys.stderr.flush()
+        for s in srcs:
+            if not os.path.lexists(s):
+                die(f'no such file or folder: {s}')
+            if not os.path.basename(s):
+                die(f'cannot copy {s} as a whole; name what is in it')
+            t = os.path.join(dest, os.path.basename(s)) if into else dest
+            rs, rt = os.path.realpath(s), os.path.realpath(t)
+            if rt == rs:
+                die(f'{s} is already there')
+            if rt.startswith(rs + os.sep):
+                die(f'cannot copy {s} into itself')
+            self.plan(s, t)
+        if sys.stderr.isatty():
+            sys.stderr.write('\x1b[K')
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def plan(self, s, t):
+        stack = [(s, t)]
+        while stack:
+            s, t = stack.pop()
+            try:
+                st = os.lstat(s)
+                if stat.S_ISDIR(st.st_mode):
+                    self.dirs.append(t)
+                    stack += [(os.path.join(s, n), os.path.join(t, n)) for n in sorted(os.listdir(s), reverse=True)]
+                elif stat.S_ISLNK(st.st_mode):
+                    self.links.append((os.readlink(s), t))
+                elif stat.S_ISREG(st.st_mode):
+                    if self.same(st, t):
+                        self.skipped += 1
+                    else:
+                        self.jobs.append((s, t, st))
+                        self.total += st.st_size
+                else:
+                    self.errors.append(f'{s}: not a regular file, left out')
+            except OSError as e:
+                self.errors.append(f'{s}: {e.strerror}')
+
+    @staticmethod
+    def same(st, t):
+        try:
+            d = os.stat(t)
+        except OSError:
+            return False
+        # FAT (most USB sticks) keeps file times to 2 seconds only.
+        return d.st_size == st.st_size and abs(d.st_mtime - st.st_mtime) <= 2
+
+    def run(self):
+        for t in self.dirs:
+            try:
+                os.makedirs(t, exist_ok=True)
+            except OSError as e:
+                self.errors.append(f'{t}: {e.strerror}')
+        for target, t in self.links:
+            try:
+                if os.path.islink(t) or os.path.isfile(t):
+                    os.remove(t)
+                os.symlink(target, t)
+            except OSError as e:
+                self.errors.append(f'{t}: cannot make the link ({e.strerror})')
+        buf, pending = bytearray(1 << 20), 0
+        view = memoryview(buf)
+        for i, (s, t, st) in enumerate(self.jobs):
+            if self.stop:
+                break
+            self.current, made, got = i + 1, False, 0
+            try:
+                with open(s, 'rb') as fi:
+                    with open(t, 'wb') as fo:
+                        made = True
+                        while True:
+                            if self.stop:
+                                raise Stop
+                            k = fi.readinto(buf)
+                            if not k:
+                                break
+                            fo.write(view[:k])
+                            got += k
+                            self.n += k
+                            pending += k
+                            if pending >= self.SYNC_EVERY:
+                                fo.flush()
+                                syncfs(fo.fileno())
+                                pending = 0
+                os.utime(t, ns=(st.st_atime_ns, st.st_mtime_ns))
+                try:
+                    os.chmod(t, stat.S_IMODE(st.st_mode))
+                except OSError:
+                    pass   # FAT has no permissions
+                self.copied += 1
+            except (OSError, Stop) as e:
+                self.n -= got
+                if made:
+                    try:
+                        os.remove(t)
+                    except OSError:
+                        pass
+                if self.stop:
+                    self.removed = t if made else None
+                    break
+                self.errors.append(f'{s}: {e.strerror}')
+        self.current = 0
+        self.stopped = self.stop and self.copied < len(self.jobs)
+        if not self.stopped:
+            self.status = 'writing the last data to the disk ...'
+            try:
+                fd = os.open(self.dest if os.path.isdir(self.dest) else os.path.dirname(self.dest), os.O_RDONLY)
+                try:
+                    syncfs(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                os.sync()
+            self.status = ''
+            self.label = f'Copied to {self.dest}'
+        self.done = True
+
+    def read(self):
+        return self.n
+
+    def last_line(self):
+        if not self.current:
+            return ''
+        return f'file {self.current:,} of {len(self.jobs):,}: {os.path.basename(self.jobs[self.current - 1][0])}'
+
+    def finish(self):
+        self.stop = True
+        self.thread.join(10)
+
+    def summary(self, completed):
+        out = [f'  {self.copied:,} of {len(self.jobs):,} files copied'
+               + (f'; {self.skipped:,} were already there and were skipped' if self.skipped else '')]
+        if self.stopped:
+            out.append('  stopped before the end; run the same command again to carry on'
+                       + (f'\n  the unfinished file was removed: {self.removed}' if self.removed else ''))
+        if self.errors:
+            out.append(f'  {len(self.errors):,} problem{"s" if len(self.errors) > 1 else ""}:')
+            out += ['    ' + e for e in self.errors[:8]]
+            if len(self.errors) > 8:
+                out.append(f'    ... and {len(self.errors) - 8:,} more')
+        return out
+
+    def exit_code(self, completed):
+        if self.stopped:
+            return 130
+        return 1 if self.errors else 0
+
+
+class Run(Source):
     def __init__(self, cmd, inner):
         if not cmd:
             die('run what? e.g.  mbcount run rclone copy gdrive:Music ~/Music')
-        self.inner, self.interval, self.done = inner, inner.interval, False
-        self.label = inner.label
+        self.inner, self.label = inner, inner.label
         os.makedirs(LOGDIR, exist_ok=True)
-        self.log = os.path.join(LOGDIR, 'run.log')
+        self.log = os.path.join(LOGDIR, f'run-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}.log')
         try:
             self.p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(self.log, 'wb'),
                                       stderr=subprocess.STDOUT)
         except OSError as e:
             die(f'cannot start {cmd[0]}: {e.strerror}')
         self.name = ' '.join(cmd)
+        # run.log always points at the newest log; only the newest few are kept.
+        link = os.path.join(LOGDIR, 'run.log')
+        try:
+            os.symlink(os.path.basename(self.log), link + '.new')
+            os.replace(link + '.new', link)
+        except OSError:
+            pass
+        for old in sorted(glob.glob(os.path.join(LOGDIR, 'run-*.log')))[:-KEEP_LOGS]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+    interval = property(lambda self: self.inner.interval)
+    status = property(lambda self: self.inner.status)
+    total = property(lambda self: self.inner.total)
 
     def read(self):
         v = self.inner.read()
@@ -178,9 +459,32 @@ class Run:
         except OSError:
             return ''
 
+    def finish(self):
+        if self.p.poll() is None:
+            try:
+                self.p.wait(10)
+            except subprocess.TimeoutExpired:
+                self.p.terminate()
+                try:
+                    self.p.wait(5)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+                    self.p.wait()
+
+    def summary(self, completed):
+        rc = self.p.returncode
+        out = [f'{self.name}\n  -> {"finished OK" if rc == 0 else f"exit code {rc}"}. Its output: {self.log}']
+        if rc != 0:
+            out.append(''.join(open(self.log, errors='replace').readlines()[-5:]).rstrip('\n'))
+        return out
+
+    def exit_code(self, completed):
+        rc = self.p.returncode
+        return 128 - rc if rc < 0 else rc
+
 
 def parse(argv):
-    o = {'total': None, 'base': 1000, 'fps': 60}
+    o = {'total': None, 'like': None, 'fps': '60', 'base': 1000, 'disk': False, 'quiet': False}
     src_args, a = [], list(argv)
     while a:
         k = a.pop(0)
@@ -189,19 +493,34 @@ def parse(argv):
             break
         if not k.startswith('--'):
             src_args.append(k)
-        elif k in ('--help',):
+            continue
+        name, eq, val = k.partition('=')
+        if name in ('--total', '--like', '--fps'):
+            if not eq:
+                if not a:
+                    die(f'{name} needs a value (see mbcount --help)')
+                val = a.pop(0)
+            o[name[2:]] = val
+        elif k == '--help':
             print(__doc__); sys.exit(0)
         elif k == '--mib':
             o['base'] = 1024
-        elif k == '--total' and a:
-            o['total'] = a.pop(0)
-        elif k.startswith('--total='):
-            o['total'] = k.split('=', 1)[1]
-        elif k == '--fps' and a:
-            o['fps'] = max(5, min(240, int(a.pop(0))))
+        elif k == '--disk':
+            o['disk'] = True
+        elif k == '--quiet':
+            o['quiet'] = True
         else:
             die(f'unknown option {k} (see mbcount --help)')
+    try:
+        fps = max(5, min(240, int(o['fps'])))
+    except ValueError:
+        die(f'--fps needs a whole number, not {o["fps"]!r}')
     total = parse_size(o['total'], o['base']) if o['total'] else None
+    if o['like']:
+        like = os.path.abspath(os.path.expanduser(o['like']))
+        if not os.path.lexists(like):
+            die(f'--like: no such file or folder: {like}')
+        total = tree_size(like, o['disk'])
     a = src_args
     mode = a.pop(0) if a else None
     if mode in ('-h', 'help'):
@@ -213,39 +532,49 @@ def parse(argv):
     elif mode == 'watch':
         if not a:
             die('watch what? e.g.  mbcount watch ~/Music')
-        src = Watch(os.path.abspath(os.path.expanduser(a[0])), total)
+        src = Watch(os.path.abspath(os.path.expanduser(a[0])), total, o['disk'])
+    elif mode == 'cp':
+        src = Copy(a)
     elif mode == 'run':
-        inner = Net(default_iface())
+        inner = None
         if a and a[0] == '--watch':
             if len(a) < 2:
                 die('--watch needs a path')
-            inner = Watch(os.path.abspath(os.path.expanduser(a[1])), None)
+            inner = Watch(os.path.abspath(os.path.expanduser(a[1])), total, o['disk'])
             a = a[2:]
         if a and a[0] == '--':
             a = a[1:]
-        src = Run(a, inner)
+        src = Run(a, inner or Net(default_iface()))
     else:
         die(f'unknown mode {mode!r} (see mbcount --help)')
-    return src, total, o['base'], o['fps']
+    return src, total or src.total, o['base'], fps, o['quiet']
 
 
 def main():
-    src, total, base, fps = parse(sys.argv[1:])
+    src, total, base, fps, quiet = parse(sys.argv[1:])
     unit = 10 ** 6 if base == 1000 else 1 << 20
     un, gn, gdiv = ('MB', 'GB', 1000) if base == 1000 else ('MiB', 'GiB', 1024)
     samples = collections.deque([(time.monotonic(), src.read())])
-    state = {'finished': False}
+    b0 = samples[0][1]
+    state = {'finished': False, 'error': ''}
     lock = threading.Lock()
 
     def sampler():
         while True:
             time.sleep(src.interval)
-            v, t = src.read(), time.monotonic()
+            was_done = src.done   # read once more after done, so the last bytes are in
+            try:
+                v = src.read()
+                state['error'] = ''
+            except Exception as e:   # keep counting: a dead sampler would freeze the screen
+                state['error'] = f'cannot read: {e}'
+                continue
+            t = time.monotonic()
             with lock:
                 samples.append((t, v))
                 while len(samples) > 2 and t - samples[0][0] > 3:
                     samples.popleft()
-                if src.done:
+                if was_done:
                     state['finished'] = True
                     return
     threading.Thread(target=sampler, daemon=True).start()
@@ -257,8 +586,9 @@ def main():
     w = tty.write
     w('\x1b[?1049h\x1b[?25l')
     t0, shown, frame = time.monotonic(), None, 1 / fps
-    shown_rate, rate_t = 0.0, 0.0
-    nxt = t0
+    shown_rate, rate_t, peak = 0.0, 0.0, 0.0
+    last_b, changed_t = b0, t0
+    nxt, completed, bb = t0, False, b0
     try:
         while True:
             now = time.monotonic()
@@ -266,6 +596,10 @@ def main():
                 (ta, ba), (tp, bp), (tb, bb) = samples[0], samples[-2 if len(samples) > 1 else -1], samples[-1]
                 finished = state['finished']
             rate = max(0.0, (bb - ba) / (tb - ta)) if tb > ta else 0.0
+            if tb - ta >= 2:   # shorter windows give spiky speeds
+                peak = max(peak, rate)
+            if bb != last_b:
+                last_b, changed_t = bb, now
             est = bb if (finished or tb <= tp) else bp + (bb - bp) * min(1.0, (now - tb) / (tb - tp))
             target = int(est // unit)
             if shown is None or target < shown - 50:
@@ -274,8 +608,14 @@ def main():
                 shown += 1
             if now - rate_t >= 0.5 or finished:
                 shown_rate, rate_t = rate, now
-            draw(w, tty, src, shown, target, shown_rate / unit, now - t0, total, unit, un, gn, gdiv, fps)
+            notes = [n for n in (src.status, state['error']) if n]
+            if target - shown > 3:
+                notes.append(f'never skip: {target - shown:,} {un} behind (faster than {fps} {un}/s)')
+            elif now - changed_t >= STALL and not finished:
+                notes.append(f'nothing new for {hms(now - changed_t)}')
+            draw(w, tty, src, shown, target, shown_rate / unit, now - t0, total, unit, un, gn, gdiv, notes)
             if finished and shown >= int(bb // unit):
+                completed = True
                 break
             nxt += frame
             time.sleep(max(0, nxt - time.monotonic()))
@@ -287,29 +627,41 @@ def main():
     finally:
         w('\x1b[?25h\x1b[?1049l')
         tty.flush()
-    el = time.monotonic() - t0
-    msg = f'{src.label}: {shown:,} {un} ({shown / gdiv:,.3f} {gn}) after {hms(el)}'
-    if isinstance(src, Run):
-        if src.p.poll() is None:
-            try:
-                src.p.wait(10)
-            except subprocess.TimeoutExpired:
-                src.p.terminate()
-        rc = src.p.returncode
-        msg += f'\n{src.name}\n  -> {"finished OK" if rc == 0 else f"exit code {rc}"}. Its output: {src.log}'
-        if rc not in (0, None):
-            msg += '\n' + ''.join(open(src.log, errors='replace').readlines()[-5:])
-    tty.write(msg + '\n')
+        if hasattr(src, 'finish'):   # also on a crash: stop the copy cleanly, wait for the command
+            src.finish()
+    # When it finished, time it by the last new byte, not by the counter catching up afterwards.
+    el = max(0.001, changed_t - t0) if completed else time.monotonic() - t0
+    real = src.n if isinstance(src, (Copy, Pipe)) else bb   # these know the exact final count
+    real_u = int(real // unit)
+    lines = [f'{src.label}: {real_u:,} {un} ({real / unit / gdiv:,.3f} {gn}) after {hms(el)}']
+    if shown is not None and real_u - shown > 3:   # it always trails a little; say so only when it fell behind
+        lines.append(f'  (the counter had reached {shown:,} {un} when you quit)')
+    stats = f'  average {(real - b0) / unit / el:,.1f} {un}/s' if el >= 1 and real - b0 >= unit else ''
+    if stats and peak:
+        stats += f', top {peak / unit:,.1f} {un}/s'
+    if stats and b0 >= unit:
+        stats += f', {(real - b0) / unit:,.0f} {un} added'
+    if stats:
+        lines.append(stats)
+    lines += src.summary(completed)
+    tty.write('\n'.join(lines) + '\n')
     tty.flush()
-    return src.p.returncode if isinstance(src, Run) else 0
+    code = src.exit_code(completed)
+    if completed and not quiet and el >= NOTIFY_AFTER:
+        tty.write('\a')
+        tty.flush()
+        notify('mbcount: done' if code == 0 else 'mbcount: finished, with problems', lines[0])
+    return code
 
 
-def draw(w, tty, src, shown, target, speed, el, total, unit, un, gn, gdiv, fps):
+def draw(w, tty, src, shown, target, speed, el, total, unit, un, gn, gdiv, notes):
     try:
         W, H = os.get_terminal_size(tty.fileno())
     except OSError:
+        W, H = 0, 0
+    if not (W and H):   # some terminals (serial lines, script) report no size
         W, H = 80, 24
-    W = max(20, W)
+    W, H = max(20, W), max(3, H)
     lines = [''] * H
 
     def put(row, segs, align='left'):
@@ -352,10 +704,9 @@ def draw(w, tty, src, shown, target, speed, el, total, unit, un, gn, gdiv, fps):
                 (f'  {frac * 100:5.1f} %   ' + (f'{hms(left)} left' if left is not None else ''), None)], 'center')
         put(y + 1, [(f'of {total / unit:,.0f} {un}', DIM)], 'center')
         y += 3
-    behind = target - shown
-    if behind > 3:
-        put(y, [(f'never skip: {behind:,} {un} behind (faster than {fps} {un}/s)', DIM)], 'center')
-    hint = (src.last_line() if isinstance(src, Run) else '') or 'Ctrl-C to quit'
+    for i, n in enumerate(notes):
+        put(y + i, [(n, DIM)], 'center')
+    hint = src.last_line() or 'Ctrl-C to quit'
     put2(H - 1, ' ' + hint, (f'{shown / gdiv:,.3f} {gn} ', None))
     frame = '\x1b[H' + '\n'.join(l + '\x1b[K' for l in lines) + '\x1b[J'
     if frame != getattr(draw, 'last', None):
@@ -365,4 +716,7 @@ def draw(w, tty, src, shown, target, speed, el, total, unit, un, gn, gdiv, fps):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:   # Ctrl-C before the screen is up (e.g. while cp looks at the files)
+        sys.exit(130)
